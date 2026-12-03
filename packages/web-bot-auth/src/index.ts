@@ -445,10 +445,12 @@ export function listSignatures(
   return Object.freeze(entries);
 }
 
-function selectLabel(
+// Labels of the web-bot-auth signatures the verifier may try, most preferred
+// first. `undefined` leaves label selection to verifySignature.
+function rankLabels(
   request: Request | RequestDescriptor,
   algorithms: readonly WebBotAlgorithm[]
-): string | undefined {
+): readonly string[] | undefined {
   const inputHeader = requestHeader(request, "signature-input");
   if (inputHeader === undefined) return undefined;
   let dictionary: ReturnType<typeof parseDictionary>;
@@ -489,11 +491,10 @@ function selectLabel(
     return policyError("no signature matches allowed algorithms");
   }
   if (candidates.length === 1) {
-    return candidates[0].label;
+    return [candidates[0].label];
   }
 
-  let bestRank = Number.POSITIVE_INFINITY;
-  let bestLabels: string[] = [];
+  const ranked: { readonly label: string; readonly rank: number }[] = [];
   for (const candidate of candidates) {
     if (candidate.rank === undefined) {
       throw new SignatureError(
@@ -501,20 +502,17 @@ function selectLabel(
         "An explicit label is required when multiple signatures include an unspecified algorithm"
       );
     }
-    if (candidate.rank < bestRank) {
-      bestRank = candidate.rank;
-      bestLabels = [candidate.label];
-    } else if (candidate.rank === bestRank) {
-      bestLabels.push(candidate.label);
-    }
+    ranked.push({ label: candidate.label, rank: candidate.rank });
   }
-  if (bestLabels.length !== 1) {
+  // Array.prototype.sort is stable, so equal ranks keep member order.
+  ranked.sort((a, b) => a.rank - b.rank);
+  if (ranked[0].rank === ranked[1].rank) {
     throw new SignatureError(
       SignatureErrorCode.LabelRequired,
       "An explicit label is required when multiple signatures share the highest-precedence algorithm"
     );
   }
-  return bestLabels[0];
+  return ranked.map((candidate) => candidate.label);
 }
 
 export async function verify<V extends WebBotVerifier>(
@@ -522,8 +520,47 @@ export async function verify<V extends WebBotVerifier>(
   options: VerifyOptions<V>
 ): Promise<VerifiedWebBotSignature<V>> {
   const algorithms = options.algorithms ?? DEFAULT_ALGORITHMS;
-  const label = options.label ?? selectLabel(request, algorithms);
   const now = seconds(options.now ?? new Date(), "now");
+  if (options.label !== undefined) {
+    return verifyLabel(request, options, algorithms, now, options.label);
+  }
+  const labels = rankLabels(request, algorithms);
+  if (labels === undefined) {
+    return verifyLabel(request, options, algorithms, now, undefined);
+  }
+  // A verifier may not know every key a signer uses, for example the
+  // ML-DSA-44 key of a request also signed with Ed25519. Move to the next
+  // signature only when the caller's resolver could not supply a verifier.
+  // A signature whose verifier was resolved but which fails any later check
+  // is rejected, so a known key cannot be downgraded to a weaker one.
+  let lastError: unknown;
+  for (const label of labels) {
+    const attempt = { resolverFailed: false };
+    try {
+      return await verifyLabel(
+        request,
+        options,
+        algorithms,
+        now,
+        label,
+        attempt
+      );
+    } catch (error) {
+      if (!attempt.resolverFailed) throw error;
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+async function verifyLabel<V extends WebBotVerifier>(
+  request: Request | RequestDescriptor,
+  options: VerifyOptions<V>,
+  algorithms: readonly WebBotAlgorithm[],
+  now: number,
+  label: string | undefined,
+  attempt: { resolverFailed: boolean } = { resolverFailed: false }
+): Promise<VerifiedWebBotSignature<V>> {
   let selected: UntrustedWebBotSignatureCandidate | undefined;
   const verified = await verifySignature(request, {
     label,
@@ -538,7 +575,13 @@ export async function verify<V extends WebBotVerifier>(
     async resolveVerifier(candidate) {
       const profile = profileCandidate(request, candidate);
       selected = profile;
-      const verifier = await options.resolver(profile);
+      let verifier: V;
+      try {
+        verifier = await options.resolver(profile);
+      } catch (error) {
+        attempt.resolverFailed = true;
+        throw error;
+      }
       if (verifier.keyid !== profile.keyid) {
         return policyError(
           "resolved verifier keyid does not match signed keyid"

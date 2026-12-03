@@ -24,6 +24,7 @@ TypeScript helpers for Web Bot Auth, as described in [draft-meunier-webbotauth-h
 ## Usage
 
 This section shows basic signing and verification. To select one of several signatures, pass its `label` to `verify`; verify each label separately when all signatures matter.
+Without a `label`, `verify` tries signatures in `algorithms` order and moves to the next one only when your `resolver` throws for a key it does not know. A signature whose key was resolved but that fails verification is rejected.
 More concrete examples are provided on [cloudflareresearch/web-bot-auth/examples](https://github.com/cloudflareresearch/web-bot-auth#examples).
 
 ### Research server for debug purposes

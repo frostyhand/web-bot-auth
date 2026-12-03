@@ -363,6 +363,13 @@ impl WebBotAuthVerifier {
     ///
     /// Fails closed if multiple `tag="web-bot-auth"` signatures omit `alg` or tie on precedence,
     /// or if the winning signature is malformed. Use [`Self::parse_all`] to inspect every signature.
+    ///
+    /// Selection happens before any key is known, so a verifier that holds only some of a
+    /// signer's keys (for example Ed25519 but not ML-DSA-44) can be handed a signature it has
+    /// no key for. Such a verifier can instead take, from [`Self::parse_all`], the one signature
+    /// that ranks highest in `algorithms` among those whose `keyid` is in its keyring, and verify
+    /// only that one. Do not try another signature when it fails: that would let a broken
+    /// higher-precedence signature fall back to a weaker one.
     pub fn parse_with_algorithms(
         message: &impl SignedMessage,
         algorithms: &[Algorithm],
@@ -1641,6 +1648,80 @@ mod tests {
             );
             assert_ne!(malformed.signature_input, msg.signature_input);
             assert!(WebBotAuthVerifier::parse(&malformed).is_err());
+        }
+    }
+
+    // `parse` selects by algorithm before the keyring is known, so a verifier
+    // holding only the Ed25519 key is handed the ML-DSA-44 signature and fails.
+    // Taking from `parse_all` the highest-precedence signature whose key is in
+    // the keyring verifies with either key alone, and still verifies only that
+    // one signature, so a broken ML-DSA-44 signature does not fall back.
+    #[cfg(feature = "rust_crypto")]
+    #[test]
+    fn test_dual_vectors_with_partial_keyring() {
+        fn select_known<B: CryptoBackend>(
+            msg: &impl SignedMessage,
+            keyring: &KeyRing<B>,
+        ) -> Option<WebBotAuthVerifier> {
+            WebBotAuthVerifier::parse_all(msg)
+                .unwrap()
+                .into_iter()
+                .filter_map(|verifier| {
+                    let details = &verifier.get_parsed_label().base.parameters.details;
+                    let known = details
+                        .keyid
+                        .as_ref()
+                        .is_some_and(|id| keyring.get(id).is_some());
+                    let rank = details
+                        .algorithm
+                        .and_then(|alg| DEFAULT_ALGORITHMS.iter().position(|a| *a == alg))?;
+                    known.then_some((rank, verifier))
+                })
+                .min_by_key(|(rank, _)| *rank)
+                .map(|(_, verifier)| verifier)
+        }
+
+        let dual: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../packages/web-bot-auth/test/test_data/web_bot_auth_dual_signature_v1.json"
+        ))
+        .unwrap();
+        for v in &dual {
+            let msg = TestMessage::from_vector(v);
+            for (ktys, label) in [
+                (&["OKP"][..], "sig1"),
+                (&["AKP"][..], "sig2"),
+                (&["OKP", "AKP"][..], "sig2"),
+            ] {
+                let mut keyring = KeyRing::default();
+                for entry in v["signatures"].as_array().unwrap() {
+                    if ktys.iter().any(|kty| entry["key"]["kty"] == *kty) {
+                        keyring
+                            .try_import_jwk(&serde_json::from_value(entry["key"].clone()).unwrap())
+                            .unwrap();
+                    }
+                }
+
+                let default = WebBotAuthVerifier::parse(&msg)
+                    .unwrap()
+                    .verify(&keyring, None);
+                if ktys == ["OKP"] {
+                    assert!(matches!(default, Err(ImplementationError::NoSuchKey)));
+                } else {
+                    default.unwrap();
+                }
+
+                let selected = select_known(&msg, &keyring).unwrap();
+                assert_eq!(selected.get_parsed_label().label.as_str(), label);
+                selected.verify(&keyring, None).unwrap();
+
+                if ktys.len() == 2 {
+                    let mut tampered = msg.clone();
+                    tampered.signature = msg.signature.replacen("sig2=:", "sig2=:AAAA", 1);
+                    let selected = select_known(&tampered, &keyring).unwrap();
+                    assert_eq!(selected.get_parsed_label().label.as_str(), "sig2");
+                    assert!(selected.verify(&keyring, None).is_err());
+                }
+            }
         }
     }
 
