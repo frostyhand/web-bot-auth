@@ -52,6 +52,7 @@
   },
   "homepage": "https://github.com/cloudflare/web-bot-auth#readme",
   "dependencies": {
+    "fetch-message-signatures": "^0.1.2",
     "structured-headers": "2.1.1"
   }
 }
