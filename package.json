@@ -1,0 +1,13 @@
+{
+  "name": "wba-207-eval",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "http-message-sig": "file:../web-bot-auth/packages/http-message-sig",
+    "fetch-message-signatures": "file:../fetch-message-signatures",
+    "structured-headers": "2.1.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}
