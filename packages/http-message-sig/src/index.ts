@@ -6,6 +6,6 @@ export const webcrypto = Object.freeze({
   verifier: createWebCryptoVerifier,
 });
 
-export * from "./core";
+export * from "./fms";
 export * from "./errors";
 export * from "./types";
